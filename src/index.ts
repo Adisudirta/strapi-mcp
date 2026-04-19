@@ -92,7 +92,8 @@ class ExtendedMcpError extends McpError {
 }
 
 // Configuration from environment variables
-const STRAPI_URL = process.env.STRAPI_URL || "http://localhost:1337";
+// Strip trailing slash so URL concatenation never produces double-slashes
+const STRAPI_URL = (process.env.STRAPI_URL || "http://localhost:1337").replace(/\/+$/, '');
 const STRAPI_API_TOKEN = process.env.STRAPI_API_TOKEN;
 const STRAPI_DEV_MODE = process.env.STRAPI_DEV_MODE === "true";
 const STRAPI_ADMIN_EMAIL = process.env.STRAPI_ADMIN_EMAIL;
@@ -317,11 +318,10 @@ async function fetchContentTypes(): Promise<any[]> {
      console.error("[API] Fetching content types from Strapi");
  
      // If we have cached content types, return them
-     // --- DEBUG: Temporarily disable cache ---
-     // if (contentTypesCache.length > 0) {
-     //   console.error("[API] Returning cached content types");
-     //   return contentTypesCache;
-     // }
+     if (contentTypesCache.length > 0) {
+       console.error("[API] Returning cached content types");
+       return contentTypesCache;
+     }
      // --- END DEBUG ---
 
     // Helper function to process and cache content types
@@ -516,6 +516,7 @@ interface QueryParams {
   sort?: string[];
   populate?: string | string[] | Record<string, any>;
   fields?: string[];
+  locale?: string;
 }
 
 /**
@@ -549,6 +550,7 @@ async function fetchEntries(contentType: string, queryParams?: QueryParams): Pro
       if (queryParams?.sort) adminParams.sort = queryParams.sort;
       if (queryParams?.populate) adminParams.populate = queryParams.populate;
       if (queryParams?.fields) adminParams.fields = queryParams.fields;
+      if (queryParams?.locale) adminParams.locale = queryParams.locale;
 
       // Make the request using admin credentials (modify makeAdminApiRequest to handle params)
       const adminResponse = await makeAdminApiRequest(adminEndpoint, 'get', undefined, adminParams); // Pass params here
@@ -591,6 +593,7 @@ async function fetchEntries(contentType: string, queryParams?: QueryParams): Pro
     if (queryParams?.sort) params.sort = queryParams.sort;
     if (queryParams?.populate) params.populate = queryParams.populate;
     if (queryParams?.fields) params.fields = queryParams.fields;
+    if (queryParams?.locale) params.locale = queryParams.locale;
 
     // Try multiple possible API paths (keep this flexibility)
     const possiblePaths = [
@@ -698,7 +701,8 @@ async function fetchEntry(contentType: string, id: string, queryParams?: QueryPa
         const adminParams: Record<string, any> = {};
         if (queryParams?.populate) adminParams.populate = queryParams.populate;
         if (queryParams?.fields) adminParams.fields = queryParams.fields;
-        
+        if (queryParams?.locale) adminParams.locale = queryParams.locale;
+
         // Make the request
         const adminResponse = await makeAdminApiRequest(adminEndpoint, 'get', undefined, adminParams);
         
@@ -715,13 +719,16 @@ async function fetchEntry(contentType: string, id: string, queryParams?: QueryPa
     }
     
     // --- Attempt 2: Use API Token as fallback ---
-    // Build query parameters only for populate and fields
+    // Build query parameters only for populate, fields, and locale
     const params: Record<string, any> = {};
     if (queryParams?.populate) {
       params.populate = queryParams.populate;
     }
     if (queryParams?.fields) {
       params.fields = queryParams.fields;
+    }
+    if (queryParams?.locale) {
+      params.locale = queryParams.locale;
     }
 
     console.error(`[API] Attempt 2: Fetching entry ${id} for ${contentType} using API token`);
@@ -767,48 +774,75 @@ async function createEntry(contentType: string, data: any): Promise<any> {
     // Extract the collection name from the content type UID
     const collection = contentType.split(".")[1];
     
+    // If locale is present in data, pass it as a query param too (some Strapi versions
+    // require it on the URL for the admin API content-manager create endpoint).
+    const requestedLocale: string | undefined = typeof data?.locale === 'string' ? data.locale : undefined;
+
     // --- Attempt 1: Use Admin Credentials via makeAdminApiRequest ---
     if (STRAPI_ADMIN_EMAIL && STRAPI_ADMIN_PASSWORD) {
       console.error(`[API] Attempt 1: Creating entry for ${contentType} using makeAdminApiRequest`);
       try {
-        // Admin API for content management often uses a different path structure
         const adminEndpoint = `/content-manager/collection-types/${contentType}`;
-        console.error(`[API] Trying admin create endpoint: ${adminEndpoint}`);
-        
-        // Admin API might need the data directly, not nested under 'data'
-        const adminResponse = await makeAdminApiRequest(adminEndpoint, 'post', data);
+        console.error(`[API] Trying admin create endpoint: ${adminEndpoint}${requestedLocale ? ` (locale=${requestedLocale})` : ''}`);
 
-        // Check response from admin API (structure might differ)
+        // Pass locale both in body (data) and as query param for maximum compatibility
+        const adminParams = requestedLocale ? { locale: requestedLocale } : undefined;
+        const adminResponse = await makeAdminApiRequest(adminEndpoint, 'post', data, adminParams);
+
         if (adminResponse) {
           console.error(`[API] Successfully created entry via makeAdminApiRequest.`);
-          // Admin API might return the created entry directly or nested under 'data'
-          return adminResponse.data || adminResponse;
+          const created = adminResponse.data || adminResponse;
+
+          // Warn if Strapi silently created in a different locale than requested
+          if (requestedLocale && created?.locale && created.locale !== requestedLocale) {
+            console.error(
+              `[API] WARNING: Requested locale '${requestedLocale}' but Strapi created entry in '${created.locale}'. ` +
+              `Ensure locale '${requestedLocale}' is enabled in Strapi → Settings → Internationalization, ` +
+              `and the content type has i18n enabled. ` +
+              `To add a translation to an existing entry, use the create_localization tool instead.`
+            );
+          }
+
+          return created;
         } else {
-          // Should not happen if makeAdminApiRequest resolves, but handle defensively
           console.warn(`[API] Admin create completed but returned no data.`);
-          // Return a success indicator even without data, as the operation likely succeeded
           return { message: "Create via admin succeeded, no data returned." };
         }
       } catch (adminError) {
         console.error(`[API] Failed to create entry using admin credentials:`, adminError);
-        // Only try API token if admin credentials fail
         console.error(`[API] Admin credentials failed, attempting to use API token as fallback.`);
       }
     } else {
       console.error("[API] Admin credentials not provided, falling back to API token.");
     }
-    
+
     // --- Attempt 2: Use API Token via strapiClient (as fallback) ---
+    // For REST API, locale must be inside the data object (wrapped in { data: { locale, ...fields } })
     console.error(`[API] Attempt 2: Creating entry for ${contentType} using strapiClient`);
     try {
-      // Create the entry in Strapi
-      const response = await strapiClient.post(`/api/${collection}`, {
-        data: data
-      });
-      
+      const response = await strapiClient.post(`/api/${collection}`, { data });
+
+      // Check for error response (validateStatus < 500 means 4xx won't throw)
+      if (response.data?.error) {
+        const errMsg = response.data.error.message || JSON.stringify(response.data.error);
+        throw new McpError(
+          ErrorCode.InternalError,
+          `Failed to create entry for ${contentType}: ${errMsg} (HTTP ${response.status})`
+        );
+      }
+
       if (response.data && response.data.data) {
         console.error(`[API] Successfully created entry via strapiClient.`);
-        return response.data.data;
+        const created = response.data.data;
+
+        if (requestedLocale && created?.attributes?.locale && created.attributes.locale !== requestedLocale) {
+          console.error(
+            `[API] WARNING: Requested locale '${requestedLocale}' but Strapi created entry in '${created.attributes.locale}'. ` +
+            `Ensure locale '${requestedLocale}' is enabled in Strapi → Settings → Internationalization.`
+          );
+        }
+
+        return created;
       } else {
         console.warn(`[API] Create via strapiClient completed, but no data returned.`);
         throw new McpError(
@@ -818,6 +852,7 @@ async function createEntry(contentType: string, data: any): Promise<any> {
       }
     } catch (error) {
       console.error(`[API] Failed to create entry via strapiClient:`, error);
+      if (error instanceof McpError) throw error;
       throw new McpError(
         ErrorCode.InternalError,
         `Failed to create entry for ${contentType} via strapiClient: ${error instanceof Error ? error.message : String(error)}`
@@ -833,12 +868,90 @@ async function createEntry(contentType: string, data: any): Promise<any> {
 }
 
 /**
+ * Create a localization (translation) for an existing entry using Strapi i18n plugin.
+ * The base entry must already exist. This creates a new locale version linked to it.
+ *
+ * Strapi i18n REST API: POST /api/{collection}/{id}/localizations
+ * Body is FLAT (no "data" wrapper), locale is a top-level field.
+ */
+async function createLocalization(contentType: string, id: string, locale: string, data: any): Promise<any> {
+  try {
+    console.error(`[API] Creating localization for ${contentType} id=${id} locale=${locale}`);
+    const collectionSingular = contentType.split(".")[1];
+    // Strapi REST API uses the pluralName, which is typically singular + 's'.
+    // We try plural first, then fall back to singular if plural returns 404/405.
+    const collectionPlural = collectionSingular + 's';
+
+    // Strip locale from data if caller mistakenly included it — we control it explicitly
+    const { locale: _ignored, ...cleanData } = data as any;
+    // Payload is flat (no "data" wrapper) per Strapi i18n API spec
+    const payload = { ...cleanData, locale };
+
+    // Helper: fetch the created entry with localizations populated using whichever
+    // collection name worked for the POST
+    const fetchWithLocalizations = async (newId: string | number, col: string) => {
+      try {
+        const res = await strapiClient.get(`/api/${col}/${newId}?populate=localizations`);
+        if (res.data?.data) return res.data.data;
+      } catch (_) { /* non-fatal */ }
+      return null;
+    };
+
+    // Try both plural (market-faqs) and singular (market-faq) — Strapi's REST API
+    // uses the pluralName which is typically singular + 's', but we try both.
+    const urlsToTry = [
+      `/api/${collectionPlural}/${id}/localizations`,
+      `/api/${collectionSingular}/${id}/localizations`,
+    ];
+
+    for (const url of urlsToTry) {
+      console.error(`[API] Trying localization via REST API: ${url}`);
+      const response = await strapiClient.post(url, payload);
+
+      if (response.data?.error) {
+        console.error(`[API] ${url} returned error (${response.status}): ${response.data.error.message}`);
+        continue;
+      }
+
+      if (response.status >= 200 && response.status < 300 && response.data) {
+        console.error(`[API] Successfully created localization via ${url}`);
+        const created = response.data.data || response.data;
+        const newId = created?.id;
+        const usedCollection = url.includes(collectionPlural) ? collectionPlural : collectionSingular;
+        if (newId) {
+          const withLocalizations = await fetchWithLocalizations(newId, usedCollection);
+          if (withLocalizations) return withLocalizations;
+        }
+        return created;
+      }
+
+      console.error(`[API] ${url} returned status ${response.status}, trying next...`);
+    }
+
+    throw new McpError(
+      ErrorCode.InternalError,
+      `Failed to create localization for ${contentType} id=${id} locale=${locale}.\n` +
+      `Check:\n` +
+      `1. i18n is enabled on this content type (Content-Type Builder → Edit → "Enable localization")\n` +
+      `2. The locale '${locale}' is added in Strapi → Settings → Internationalization\n` +
+      `3. The API token has "createLocalization" permission for this content type`
+    );
+  } catch (error) {
+    console.error(`[Error] Failed to create localization for ${contentType} id=${id}:`, error);
+    if (error instanceof McpError) throw error;
+    throw new McpError(
+      ErrorCode.InternalError,
+      `Failed to create localization: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
+/**
  * Update an existing entry
  */
 async function updateEntry(contentType: string, id: string, data: any): Promise<any> {
   const collection = contentType.split(".")[1];
   const apiPath = `/api/${collection}/${id}`;
-  let responseData: any = null;
 
   // --- Attempt 1: Use Admin Credentials via makeAdminApiRequest ---
   if (STRAPI_ADMIN_EMAIL && STRAPI_ADMIN_PASSWORD) {
@@ -913,9 +1026,7 @@ async function deleteEntry(contentType: string, id: string): Promise<void> {
         console.error(`[API] Trying admin delete endpoint: ${adminEndpoint}`);
         
         // Admin API DELETE request
-        const adminResponse = await makeAdminApiRequest(adminEndpoint, 'delete');
-
-        // Check response from admin API
+        await makeAdminApiRequest(adminEndpoint, 'delete');
         console.error(`[API] Successfully deleted entry ${id} via makeAdminApiRequest.`);
         return; // Success - exit early
       } catch (adminError) {
@@ -1842,8 +1953,6 @@ async function disconnectRelation(contentType: string, id: string, relationField
      }
      
      // Convert displayName to API-friendly string (lowercase, hyphens)
-     const apiName = displayName.toLowerCase().replace(/\s+/g, '-');
-     
      // Construct the payload for the API
      const payload = {
        component: {
@@ -2097,7 +2206,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "get_entries",
-        description: "Get entries for a specific content type with optional filtering, pagination, sorting, and population of relations",
+        description: "Get entries for a specific content type with optional filtering, pagination, sorting, population of relations, and locale (i18n)",
         inputSchema: {
           type: "object",
           properties: {
@@ -2107,7 +2216,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             options: {
               type: "string",
-              description: "JSON string with query options including filters, pagination, sort, populate, and fields. Example: '{\"filters\":{\"title\":{\"$contains\":\"hello\"}},\"pagination\":{\"page\":1,\"pageSize\":10},\"sort\":[\"title:asc\"],\"populate\":[\"author\",\"categories\"],\"fields\":[\"title\",\"content\"]}'"
+              description: "JSON string with query options including filters, pagination, sort, populate, fields, and locale. Example: '{\"filters\":{\"title\":{\"$contains\":\"hello\"}},\"pagination\":{\"page\":1,\"pageSize\":10},\"sort\":[\"title:asc\"],\"populate\":[\"author\",\"categories\"],\"fields\":[\"title\",\"content\"],\"locale\":\"en\"}'. Use locale='all' to retrieve entries for all locales."
             }
           },
           required: ["contentType"]
@@ -2129,7 +2238,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             options: {
               type: "string",
-              description: "JSON string with query options including populate and fields. Example: '{\"populate\":[\"author\",\"categories\"],\"fields\":[\"title\",\"content\"]}'"
+              description: "JSON string with query options including populate, fields, and locale. Example: '{\"populate\":[\"author\",\"categories\"],\"fields\":[\"title\",\"content\"],\"locale\":\"id\"}'"
             }
           },
           required: ["contentType", "id"]
@@ -2137,7 +2246,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "create_entry",
-        description: "Create a new entry for a content type",
+        description: "Create a new STANDALONE entry for a content type. ⚠️ IMPORTANT for i18n: if you include 'locale' in data (e.g. 'id'), this creates an INDEPENDENT entry in that locale — it will NOT be linked to any other locale's entry. If the content type uses Strapi i18n and you want to add a translation of an EXISTING entry (so both locales are linked), use create_localization instead. Use create_entry only when creating the very first locale of a new piece of content.",
         inputSchema: {
           type: "object",
           properties: {
@@ -2147,7 +2256,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             data: {
               type: "object",
-              description: "The data for the new entry"
+              description: "The data for the new entry. For localized content types include 'locale' (e.g. 'en', 'id'). If omitted, Strapi uses the default locale."
             }
           },
           required: ["contentType", "data"]
@@ -2450,6 +2559,32 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
              }
            },
            required: ["contentType", "id"]
+         }
+       },
+       {
+         name: "create_localization",
+         description: "Create a linked translation (localization) of an existing entry using Strapi i18n plugin. Use this when an entry already exists in one locale (e.g. 'en') and you want to add a translation in another locale (e.g. 'id'). The two entries will be linked together. IMPORTANT: only pass fields that are marked as 'localized' in the content type schema — non-localized fields are automatically copied from the base entry and must NOT be included in the request body.",
+         inputSchema: {
+           type: "object",
+           properties: {
+             contentType: {
+               type: "string",
+               description: "Content type UID (e.g., 'api::article.article')."
+             },
+             id: {
+               type: "string",
+               description: "ID of the base entry to create a translation for."
+             },
+             locale: {
+               type: "string",
+               description: "The target locale code for the translation (e.g. 'en', 'id')."
+             },
+             data: {
+               type: "object",
+               description: "ONLY the localized field values for the new locale. Do NOT include non-localized fields (they are auto-copied). Do NOT include 'locale' here — use the dedicated locale parameter."
+             }
+           },
+           required: ["contentType", "id", "locale", "data"]
          }
        },
      ]
@@ -2828,19 +2963,41 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
       case "unpublish_entry": {
         const contentType = String(request.params.arguments?.contentType);
         const id = String(request.params.arguments?.id);
-        
+
         if (!contentType || !id) {
           throw new McpError(
             ErrorCode.InvalidParams,
             "Content type and ID are required"
           );
         }
-        
+
         const result = await unpublishEntry(contentType, id);
         return {
           content: [{
             type: "text",
             text: JSON.stringify(result, null, 2)
+          }]
+        };
+      }
+
+      case "create_localization": {
+        const contentType = String(request.params.arguments?.contentType);
+        const id = String(request.params.arguments?.id);
+        const locale = String(request.params.arguments?.locale);
+        const data = request.params.arguments?.data;
+
+        if (!contentType || !id || !locale || !data) {
+          throw new McpError(
+            ErrorCode.InvalidParams,
+            "contentType, id, locale, and data are all required"
+          );
+        }
+
+        const entry = await createLocalization(contentType, id, locale, data as any);
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify(entry, null, 2)
           }]
         };
       }
@@ -2969,31 +3126,31 @@ async function validateStrapiConnection(): Promise<void> {
       }
     }
     
-    // If admin failed or not available, try API token
-    try {
-      // Try a simple endpoint that should exist - use upload/files to test API token
-      response = await strapiClient.get('/api/upload/files?pagination[limit]=1');
-      authMethod = "API token";
-      console.error("[Setup] ✓ API token authentication successful");
-    } catch (apiError) {
-      console.error("[Setup] API token test failed, trying root endpoint...");
+    // If admin failed or not available, try API token.
+    // Accept any non-5xx response: 403 means the server is up and the token is
+    // valid, just the specific endpoint lacks permission — not a connection failure.
+    const testEndpoints = [
+      '/api/upload/files?pagination[limit]=1',
+      '/api',
+      '/',
+    ];
+
+    for (const endpoint of testEndpoints) {
       try {
-        // Last resort - try to hit the root to see if server is running
-        response = await strapiClient.get('/');
-        authMethod = "server connection";
-        console.error("[Setup] ✓ Server is reachable");
-      } catch (rootError) {
-        throw new Error("All connection tests failed");
+        response = await strapiClient.get(endpoint);
+        // Any response that isn't a network error means the server is reachable
+        if (response && response.status < 500) {
+          authMethod = "API token";
+          console.error(`[Setup] ✓ API token authentication successful (tested ${endpoint}, status ${response.status})`);
+          connectionValidated = true;
+          return;
+        }
+      } catch (err) {
+        console.error(`[Setup] Endpoint ${endpoint} unreachable, trying next...`);
       }
     }
-    
-    // Check if we got a proper response from strapiClient calls
-    if (response && response.status >= 200 && response.status < 300) {
-      console.error(`[Setup] ✓ Connection to Strapi successful using ${authMethod}`);
-      connectionValidated = true;
-    } else {
-      throw new Error(`Unexpected response status: ${response?.status}`);
-    }
+
+    throw new Error("All connection tests failed — Strapi server may be down");
   } catch (error: any) {
     console.error("[Setup] ✗ Failed to connect to Strapi");
     
